@@ -1,4 +1,4 @@
-name: Build Windows installer
+name: Build Windows + Android
 
 on:
   workflow_dispatch:
@@ -46,3 +46,95 @@ jobs:
         run: |
           $exe = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
           gh release create "build-${{ github.run_number }}" $exe.FullName --title "Windows build ${{ github.run_number }}" --notes "Automated Windows x64 NSIS installer build." --prerelease
+
+  android:
+    name: Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS: 37.0.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-37.0" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - run: npm ci
+      - name: Restore binary assets (icons, logos, sounds)
+        run: node scripts/restore-binary-assets.mjs
+      - run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Build release APK
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if npm run tauri -- android build --apk --ci; then
+              ok=1
+              break
+            fi
+            echo "Android release APK build failed on attempt $attempt, retrying..." >&2
+            sleep 20
+          done
+          if [ "$ok" -ne 1 ]; then
+            exit 1
+          fi
+      - name: Sign release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          umask 077
+          keystore="$RUNNER_TEMP/android-release.keystore"
+          trap 'rm -f "$keystore"' EXIT
+          unsigned_apk=$(ls src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk | head -n 1)
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+              --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "$RUNNER_TEMP/musetalk-android-universal.apk" \
+              "$unsigned_apk"
+          else
+            echo "No release keystore configured; signing with the standard Android debug key (sideload builds only)." >&2
+            debug_keystore="$HOME/.android/debug.keystore"
+            if [ ! -f "$debug_keystore" ]; then
+              mkdir -p "$HOME/.android"
+              keytool -genkeypair -keystore "$debug_keystore" -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+            fi
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+              --ks "$debug_keystore" --ks-key-alias androiddebugkey \
+              --ks-pass pass:android --key-pass pass:android \
+              --out "$RUNNER_TEMP/musetalk-android-universal.apk" \
+              "$unsigned_apk"
+          fi
+      - name: Verify APK signature
+        run: '"$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP/musetalk-android-universal.apk"'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-universal-apk
+          path: ${{ runner.temp }}/musetalk-android-universal.apk
+          if-no-files-found: error
+      - name: Publish APK as prerelease
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "android-build-${{ github.run_number }}" "$RUNNER_TEMP/musetalk-android-universal.apk" --title "Android build ${{ github.run_number }}" --notes "Automated Android universal APK build (Android 7.0+)." --prerelease
